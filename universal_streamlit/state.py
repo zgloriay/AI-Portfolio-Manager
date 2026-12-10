@@ -19,10 +19,12 @@ def secret(k,d=''):
     except (FileNotFoundError,KeyError):return os.getenv(k,d)
 
 def apply_proposal(p):
+    """Apply reviewed inputs and clear only calculations affected by actual changes."""
+    invalidate()
     for k,v in p.get('values',{}).items():
         if k in {'risk_aversion','expenses','wage_growth','expense_growth','reserve','tickers'}:st.session_state[k]=v
     st.session_state.proposals=[]
-    st.session_state.results={}
+    invalidate()
 
 def snapshot():
     s=st.session_state
@@ -31,11 +33,51 @@ def snapshot():
     payload['constraints']['use_custom_return_target']=s.custom_return
     return payload
 
-def invalidate():
-    p=snapshot();p.pop('results')
-    for derived in ['required_return','benchmark_expected_return','minimum_expected_return','return_target_status']:
-        p['constraints'].pop(derived,None)
-    digest=hashlib.sha256(json.dumps(p,sort_keys=True).encode()).hexdigest()
-    if st.session_state.get('fingerprint') not in (None,digest):st.session_state.results={}
-    st.session_state.fingerprint=digest
+def input_fingerprints(payload):
+    """Separate plan inputs from risk limits and the manually selected shock."""
+    market = {k: v for k, v in payload['market'].items() if k != 'risk_free_rate'}
+    market['base_currency'] = payload['client']['base_currency']
+    constraints = {k: payload['constraints'].get(k) for k in (
+        'allow_short', 'allow_borrowing', 'allow_negative_cash',
+        'use_short_proceeds_for_longs', 'short_collateral_required', 'funding_limit',
+    )}
+    groups = {
+        'plan': {**{k: payload.get(k, {}) for k in ('preferences', 'goals', 'flows')},
+                 'client': {k:v for k,v in payload.get('client',{}).items() if k!='risk_aversion'}},
+        'market': market,
+        'risk': {'risk': payload['risk'], 'constraints': constraints,
+                 'risk_aversion': payload['client'].get('risk_aversion')},
+        'shock': payload['stress'],
+        'policy': payload['policy'],
+    }
+    return {k: hashlib.sha256(json.dumps(v, sort_keys=True, allow_nan=False).encode()).hexdigest()
+            for k, v in groups.items()}
 
+
+def invalidated_modules(previous, current):
+    if previous is None:
+        return set()
+    changed = {k for k in current if current[k] != previous.get(k)}
+    models = set()
+    if 'plan' in changed:
+        models.update(('client_profile', 'cashflows', 'required_return', 'optimization',
+                       'risk_metrics', 'benchmark', 'stress_test', 'rebalancing'))
+    # Currency belongs to the market fingerprint; other client edits reuse dated prices/rates.
+    if 'market' in changed:
+        models.update(('market_data', 'return_risk', 'optimization', 'risk_metrics',
+                       'benchmark', 'stress_test', 'rebalancing'))
+    if 'risk' in changed:
+        models.update(('optimization', 'risk_metrics', 'benchmark', 'stress_test', 'rebalancing'))
+    if 'shock' in changed:
+        models.update(('stress_test', 'rebalancing', 'risk_metrics'))
+    if 'policy' in changed:
+        models.update(('rebalancing', 'risk_metrics'))
+    return models
+
+
+def invalidate():
+    current = input_fingerprints(snapshot())
+    previous = st.session_state.get('_input_fingerprints')
+    for module in invalidated_modules(previous, current):
+        st.session_state.results.pop(module, None)
+    st.session_state['_input_fingerprints'] = current
